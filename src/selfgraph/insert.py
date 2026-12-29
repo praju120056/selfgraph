@@ -4,9 +4,11 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+import secrets
+from collections import deque
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import suppress
-from datetime import date
+from datetime import date, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
@@ -16,7 +18,7 @@ from . import _ops
 from ._execution import _store_call
 from ._ops import _require_bool, _require_json_mapping, _require_optional_text, parse_time
 from ._redact import Redact, Redactor, redacted_warning, redactor
-from ._serde import L_EVIDENCE, L_SOURCE_VERSION, _stored_json, now
+from ._serde import L_EVIDENCE, L_SOURCE_VERSION, _parse_iso, _stored_json, from_iso, json_iso, now
 from ._telemetry import counted
 from ._tracing import insert_attributes, sync_attributes, traced_method
 from .code._index import _held_sources, _retired
@@ -66,6 +68,8 @@ __all__ = ["Insert"]
 _log = logging.getLogger(__name__)
 _SYNC_PAGE = 100
 _STOPS_SYNC = frozenset({"llm_auth_failed", "llm_model_not_found", "missing_package"})
+_STOP_AFTER = 3
+_CLAIM_FOR = timedelta(minutes=10)
 
 
 @tool_signatures
@@ -228,6 +232,7 @@ class Insert:
         chunk_size: int | None = None,
         chunk_overlap: int | None = None,
         guard: Callable[[GraphPrimitives], Awaitable[None]] | None = None,
+        turn: asyncio.Event | None = None,
         rechunk: bool = True,
     ) -> InsertResult:
         """Validate, extract, and write one text, as insert.text does inside its span.
@@ -237,6 +242,7 @@ class Insert:
             yields even when the text is unchanged; every other parameter, restate included, is insert.text's.
         @param rules (Redactor | None): masks the text and evidence quotes before anything else reads them.
         @param guard (Callable[[GraphPrimitives], Awaitable[None]] | None): as _apply_facts takes it.
+        @param turn (asyncio.Event | None): set when the texts before this one are written, which the write waits for.
         @param rechunk (bool): as _apply_facts takes it.
         @return (InsertResult): what was inserted.
         """
@@ -346,6 +352,7 @@ class Insert:
             chunking=chunking,
             sizes=sizes,
             extraction=extraction,
+            turn=turn,
         )
         tier = self._tier(extractor)
         fingerprint = _fingerprint(extractor, tier, chunking, sizes)
@@ -387,6 +394,8 @@ class Insert:
                     message="instructions and prompts apply only to LLM extraction, and no LLM is configured",
                 )
             )
+        if turn is not None:
+            await turn.wait()
         return await self._c._apply_facts(
             facts,
             source_id=source_id,
@@ -436,26 +445,38 @@ class Insert:
 
     @counted("insert.build_facts")
     async def build_facts(
-        self, *, limit: int | None = None, retry_failed: bool = False, **options: Unpack[_NoOptions]
+        self,
+        *,
+        limit: int | None = None,
+        at_once: int = 1,
+        retry_failed: bool = False,
+        **options: Unpack[_NoOptions],
     ) -> SyncResult:
         """Extract and write the facts of the sources saved with facts="later", in the order they were saved.
 
         Each source is one write, and the graph is complete when the call returns with no failed source and no limit.
-        A source whose extraction fails is marked failed and left out of later calls unless retry_failed is set. An
-        error every source would hit (llm_auth_failed, llm_model_not_found, missing_package) and any store error stop
-        the call and leave the rest waiting. A source built, replaced, retired, or erased in the meantime is left out.
+        With at_once, that many texts are extracted at the same time and still written one by one in the order saved, so
+        the graph is the same. A source an LLM or a custom extractor reads is claimed first, and one another build has
+        claimed is left out, with one facts_claimed warning, until its claim ends after 10 minutes. A source whose
+        extraction fails is marked failed and left out of later calls unless retry_failed is set. Three failures in a
+        row stop the call with a build_stopped warning. An error every source would hit (llm_auth_failed,
+        llm_model_not_found, missing_package) and any store error stop the call too, and leave the rest waiting. A
+        source built, replaced, retired, or erased in the meantime is left out.
 
         Args:
             limit: the most sources to build, None for all that wait now.
+            at_once: how many texts to extract at the same time. Each runs its own LLM calls, up to the LLM's
+                concurrency, and a custom extractor must allow calls that overlap.
             retry_failed: build the failed sources again too.
 
         Returns:
             each built or failed source with its insert result, and every warning.
         """
-        check_options("insert.build_facts", options, ["limit", "retry_failed"])
+        check_options("insert.build_facts", options, ["limit", "at_once", "retry_failed"])
         _require_bool("retry_failed", retry_failed)
         if limit is not None:
             _require_count("limit", limit, minimum=1, named=True)
+        _require_count("at_once", at_once, minimum=1, named=True)
         if self._c._extractor is None and self._c._extraction == "off":
             raise ValidationError("build_facts needs a graph that extracts, and this one has extraction off")
         ns = self._c.namespace
@@ -465,13 +486,73 @@ class Insert:
             if await _ops.waiting_versions(reader, ns, settled=True):
                 await self._c._in_tx(partial(_ops.clear_settled, ns=ns))
             rows = await _ops.waiting_versions(reader, ns)
+            todo = iter([r for r in rows if retry_failed or r["facts_state"] == "waiting"])
             out = SyncResult()
-            for row in [r for r in rows if retry_failed or r["facts_state"] == "waiting"][:limit]:
-                with suppress(_NotWaiting):
-                    source, warnings = await self._settle(row, self._build(row))
-                    out.sources.append(source)
-                    out.warnings.extend(warnings)
+            failures = taken = 0
+            held: list[datetime] = []
+            running: deque[tuple[dict[str, Any], asyncio.Event, asyncio.Task[InsertResult]]] = deque()
+            try:
+                while failures < _STOP_AFTER:
+                    while (
+                        taken != limit
+                        and len(running) < at_once
+                        and not (failures and running)
+                        and (row := await self._claim(todo, held))
+                    ):
+                        taken += 1
+                        turn = asyncio.Event()
+                        running.append((row, turn, asyncio.create_task(self._build(row, turn))))
+                    if not running:
+                        break
+                    row, turn, build = running[0]
+                    turn.set()
+                    with suppress(_NotWaiting):
+                        source, warnings = await self._settle(row, build)
+                        failures = failures + 1 if source.status == "failed" else 0
+                        out.sources.append(source)
+                        out.warnings.extend(warnings)
+                    running.popleft()
+            finally:
+                for _, _, build in running:
+                    build.cancel()
+                await asyncio.gather(*(build for *_, build in running), return_exceptions=True)
+                claims = [row for row, *_ in running if row.get("facts_claim") is not None]
+                if claims:
+                    with suppress(StoreError):
+                        await self._c._in_tx(partial(_ops.release_facts, ns=ns, rows=claims))
+            if failures >= _STOP_AFTER:
+                message = f"the build stopped after {_STOP_AFTER} failed sources in a row; the rest keep waiting"
+                out.warnings.append(InsertWarning(code="build_stopped", message=message))
+            if held:
+                message = (
+                    f"{len(held)} waiting source(s) skipped: another build, running or stopped, holds them until "
+                    f"{json_iso(max(held))}; build again after that"
+                )
+                out.warnings.append(InsertWarning(code="facts_claimed", message=message))
             return out
+
+    async def _claim(self, todo: Iterator[dict[str, Any]], held: list[datetime]) -> dict[str, Any] | None:
+        """Take the next waiting version, claimed first when an LLM or a custom extractor will read it.
+
+        @param todo (Iterator[dict[str, Any]]): the listed versions still to build.
+        @param held (list[datetime]): receives the end of each claim of another build that is passed over.
+        @return (dict[str, Any] | None): the version row, or None when none is left.
+        """
+        for row in todo:
+            at, token = now(), secrets.token_hex(8)
+            if self._c._extractor is None and self._c._extraction != "llm":
+                until = from_iso(row.get("facts_claimed_until"))
+                if until is None or until <= at:
+                    return row
+                held.append(until)
+                continue
+            claim = partial(_ops.claim_facts, ns=self._c.namespace, row=row, token=token, at=at, until=at + _CLAIM_FOR)
+            claimed = await self._c._in_tx(claim)
+            if claimed is not None and claimed["facts_claim"] == token:
+                return claimed
+            if claimed is not None:
+                held.append(_parse_iso(claimed["facts_claimed_until"]))
+        return None
 
     async def _settle(
         self, row: dict[str, Any], build: Awaitable[InsertResult]
@@ -499,10 +580,11 @@ class Insert:
             source.status = "added"
         return source, found
 
-    async def _build(self, row: dict[str, Any]) -> InsertResult:
+    async def _build(self, row: dict[str, Any], turn: asyncio.Event) -> InsertResult:
         """Extract one waiting version and write its facts, unless it stopped waiting before the write.
 
         @param row (dict[str, Any]): the version row.
+        @param turn (asyncio.Event): set when the versions before this one are written.
         @return (InsertResult): what was inserted; raises _NotWaiting when there is nothing to build any more.
         """
         ns = self._c.namespace
@@ -531,6 +613,7 @@ class Insert:
             force=True,
             rules=None,
             guard=guard,
+            turn=turn,
             rechunk=False,
         )
 

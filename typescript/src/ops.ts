@@ -8906,6 +8906,8 @@ export async function resavedTargets(
   return returnedTargets(runner, ns, sourceId, prior, facts);
 }
 
+export const NO_CLAIM = { facts_claim: null, facts_claimed_until: null };
+
 /**
  * Report whether a source with no stored evidence was never recorded, and states only entities and relations.
  *
@@ -8979,7 +8981,7 @@ export function savedAt(row: Props | null, current: readonly string[], saving = 
  * @param rows (Props[]): the version rows.
  */
 export async function clearMarks(runner: Runner, ns: string, rows: Props[]): Promise<void> {
-  const keys = ["incomplete", "facts_state", "facts_since", "facts_json"];
+  const keys = ["incomplete", "facts_state", "facts_since", "facts_json", ...Object.keys(NO_CLAIM)];
   const write = (marked: (row: Props) => Props) =>
     runner.upsertNodes(
       ns,
@@ -9027,13 +9029,63 @@ export async function clearSettled(runner: Runner, ns: string): Promise<void> {
  *
  * @param runner (Runner): the graph runner.
  * @param ns (string): the namespace.
- * @param row (Props): the version row as the build read it.
+ * @param row (Props): the version row as the build read or claimed it.
+ * @param claimed (boolean): also give null when another build claimed the version since.
  * @return (Props | null): the row now, or null when it was built, replaced, retired, erased, or saved again since.
  */
-export async function stillWaits(runner: Runner, ns: string, row: Props): Promise<Props | null> {
+export async function stillWaits(runner: Runner, ns: string, row: Props, claimed = true): Promise<Props | null> {
   const stored = (await versionsOf(runner, ns, row.source_id as string)).find((v) => v.id === row.id);
   const current = stored !== undefined && waits(stored) && (stored.replaced_by ?? null) === null;
-  return current && stored.facts_since === row.facts_since ? stored : null;
+  if (!current || stored.facts_since !== row.facts_since) return null;
+  return !claimed || (stored.facts_claim ?? null) === (row.facts_claim ?? null) ? stored : null;
+}
+
+/**
+ * Claim a waiting version before its extraction, so that another build does not extract it too.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param row (Props): the version row as the build listed it.
+ * @param token (string): the random token of this claim.
+ * @param at (Date): the time now, compared with the end the clock of another build gave its claim.
+ * @param until (Date): when another build may take the claim over.
+ * @return (Props | null): the claimed row, the stored row with the token of another build that holds it, or null when it no longer waits.
+ */
+export async function claimFacts(
+  runner: Runner,
+  ns: string,
+  row: Props,
+  token: string,
+  at: Date,
+  until: Date,
+): Promise<Props | null> {
+  await lockKeys(runner, ns, [ids.sourceNodeId(row.source_id as string)]);
+  const stored = await stillWaits(runner, ns, row, false);
+  const held = fromIso(stored?.facts_claimed_until as string | null | undefined);
+  if (stored === null || stored.facts_state !== row.facts_state) return null;
+  if (held && held > at) return stored;
+  const props = { ...stored, facts_claim: token, facts_claimed_until: toIso(until) };
+  await runner.upsertNode(ns, L_SOURCE_VERSION, row.id as string, props);
+  return props;
+}
+
+/**
+ * Give up the claims a build stops with, so the next build need not wait for them to end.
+ *
+ * @param runner (Runner): the graph runner.
+ * @param ns (string): the namespace.
+ * @param rows (Props[]): the claimed rows; a claim another build took over stays.
+ */
+export async function releaseFacts(runner: Runner, ns: string, rows: Props[]): Promise<void> {
+  await lockKeys(
+    runner,
+    ns,
+    rows.map((row) => ids.sourceNodeId(row.source_id as string)),
+  );
+  for (const row of rows) {
+    const stored = await stillWaits(runner, ns, row);
+    if (stored) await runner.upsertNode(ns, L_SOURCE_VERSION, row.id as string, { ...stored, ...NO_CLAIM });
+  }
 }
 
 /**
@@ -9074,7 +9126,7 @@ export async function failFacts(runner: Runner, ns: string, row: Props, error: s
   const stored = await stillWaits(runner, ns, row);
   if (stored === null) return;
   const settings = dumps({ ...loadsStored<JsonObject>(stored, "facts_json", {}), error });
-  const props = { ...stored, facts_state: "failed", facts_json: settings };
+  const props = { ...stored, facts_state: "failed", facts_json: settings, ...NO_CLAIM };
   await runner.upsertNode(ns, L_SOURCE_VERSION, row.id as string, props);
 }
 
@@ -10288,6 +10340,7 @@ export async function eraseSource(
   if ((await runner.getNode(ns, L_SOURCE, nodeId)) === null) {
     throw new NotFoundError("Source", sourceId, undefined, { namespace: ns });
   }
+  if (!dryRun) await lockKeys(runner, ns, [nodeId]);
   const rows = await scan(nodeListing(runner, ns, L_EVIDENCE, { equals: { source_id: sourceId } }), BATCH);
   const evidence = rows.map(idOf);
   const targets = dedupList(rows.map((row) => row.target_id as string));

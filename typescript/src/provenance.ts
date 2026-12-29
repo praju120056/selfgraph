@@ -141,7 +141,12 @@ export async function recordSource(
       ...waiting,
     });
   } else if (args.waits) {
-    await runner.upsertNode(ns, L_SOURCE_VERSION, sv, { ...stored, ...waiting, extraction_fingerprint: null });
+    await runner.upsertNode(ns, L_SOURCE_VERSION, sv, {
+      ...stored,
+      ...waiting,
+      ...ops.NO_CLAIM,
+      extraction_fingerprint: null,
+    });
   } else if (Object.keys(marks).some((mark) => !stored[mark])) {
     await runner.upsertNode(ns, L_SOURCE_VERSION, sv, { ...stored, ...marks });
   }
@@ -268,7 +273,7 @@ export async function linkVersion(
   if (stored !== null && (stored.facts_state ?? null) !== null && !waits) {
     if (incomplete) {
       const settings = { ...loadsStored<JsonObject>(stored, "facts_json", {}, "object"), error };
-      changes = { ...changes, facts_state: "failed", facts_json: dumps(settings) };
+      changes = { ...changes, facts_state: "failed", facts_json: dumps(settings), ...ops.NO_CLAIM };
     } else {
       await ops.clearMarks(runner, ns, [{ ...stored, ...changes }]);
       changes = {};

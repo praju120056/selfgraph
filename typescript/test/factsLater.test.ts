@@ -1,5 +1,12 @@
-import { expect, it } from "vitest";
-import { ExtractionError, type Extractor, SelfGraph, type SelfGraphOptions, ValidationError } from "../src/index.js";
+import { expect, it, vi } from "vitest";
+import {
+  ExtractionError,
+  type Extractor,
+  type LLMClient,
+  SelfGraph,
+  type SelfGraphOptions,
+  ValidationError,
+} from "../src/index.js";
 import { forEachStore, freshGraphs, type StoreSpec } from "./helpers.js";
 
 const KEY = "sk-proj-FAKEfakeFAKEfake0000notreal";
@@ -331,5 +338,143 @@ await forEachStore("insert.text with facts later", (spec: StoreSpec) => {
       await expect(call).rejects.toThrow(expect.objectContaining({ field: "facts" }));
     }
     await expect(fresh({ extraction: "off" }).insert.buildFacts()).rejects.toThrow(ValidationError);
+    const none = graph.insert.buildFacts({ at_once: 0 });
+    await expect(none).rejects.toThrow(expect.objectContaining({ code: "invalid_argument", field: "at_once" }));
+  });
+
+  const save = async (graph: SelfGraph, count: number) => {
+    for (let i = 0; i < count; i++) {
+      await graph.insert.text(`Item ${i} is here`, { source_id: `s${i}`, facts: "later" });
+    }
+  };
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  it.each([false, true])("extracts several texts at once and gives the serial graph, schema %s", async (typed) => {
+    const schema = {
+      entities: [{ name: "Person" }, { name: "Product" }, { name: "Project" }],
+      relations: [{ type: "OWNS", from: { types: ["Person"] }, to: { types: ["Product"] } }],
+    };
+    const graphs = [];
+    for (const at_once of [1, 4]) {
+      let running = 0;
+      let most = 0;
+      const llm: LLMClient = {
+        generate: async ({ user, output }) => {
+          const kind = Object.keys((output as unknown as { shape: object }).shape)[0]!;
+          const number = user.split("Item ").at(-1)!.split(" ")[0];
+          if (kind === "entities") most = Math.max(most, ++running);
+          await sleep(number === "0" ? 300 : 20);
+          if (kind === "entities") running--;
+          const entities = [{ type: "Person", name: `Owner ${number}` }];
+          if (number === "0") entities.push({ type: "Project", name: "Atlas" });
+          const relations = [{ from_name: `Owner ${number}`, type: "OWNS", to_name: "Atlas" }];
+          return output.parse({ [kind]: { entities, relations }[kind] ?? [] });
+        },
+      };
+      const graph = fresh({ llm, ...(typed && { schema }) });
+      await save(graph, 8);
+      const done = await graph.insert.buildFacts({ at_once });
+      expect(done.sources.map((s) => s.source_id)).toEqual([0, 1, 2, 3, 4, 5, 6, 7].map((i) => `s${i}`));
+      expect(most > 1).toBe(at_once > 1);
+      expect(most).toBeLessThanOrEqual(at_once);
+      graphs.push(await dump(graph));
+    }
+    expect(graphs[0]).toEqual(graphs[1]);
+  });
+
+  it("extracts each source once when two builds run", async () => {
+    const extractor = new Counting(() => sleep(30));
+    const graph = fresh({ extractor });
+    await save(graph, 12);
+    const builds = [graph, beside(graph, { extractor })].map((g) => g.insert.buildFacts({ at_once: 2 }));
+    const done = await Promise.all(builds);
+    expect(extractor.calls).toBe(12);
+    expect(done.flatMap((result) => result.sources)).toHaveLength(12);
+  });
+
+  it("leaves a claimed source to its build until the claim ends, and writes nothing after losing it", async () => {
+    let takeOver = async (): Promise<unknown> => null;
+    const slow = fresh({ extractor: new Counting(() => takeOver()) });
+    const fast = beside(slow, { extractor: new Counting() });
+    await save(slow, 1);
+    const real = Date.now;
+    takeOver = async () => {
+      const { sources, warnings } = await fast.insert.buildFacts();
+      const [row] = await slow.store.matchNodes(slow.namespace, "SourceVersion", {});
+      const until = new Date(row!.facts_claimed_until as string).toISOString().slice(0, 23);
+      expect([sources, warnings.map((w) => w.code)]).toEqual([[], ["facts_claimed"]]);
+      expect(warnings[0]!.message).toMatch(/^1 waiting source\(s\) skipped: /);
+      expect(warnings[0]!.message).toContain(`holds them until ${until}`);
+      vi.useFakeTimers({ now: real() + 11 * 60_000, toFake: ["Date"] });
+      expect((await fast.insert.buildFacts()).sources).toHaveLength(1);
+    };
+    try {
+      expect((await slow.insert.buildFacts()).sources).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(await slow.insert.waiting()).toEqual([]);
+  });
+
+  it("leaves a claimed source to its build in every build, and does not count it", async () => {
+    let others = async (): Promise<void> => {};
+    const slow = fresh({ extractor: new Counting(() => others()) });
+    await save(slow, 3);
+    others = async () => {
+      others = async () => {};
+      for (const [other, source] of [
+        [beside(slow), "s1"],
+        [beside(slow, { extractor: new Counting() }), "s2"],
+      ] as const) {
+        const { sources, warnings } = await other.insert.buildFacts({ limit: 1 });
+        expect([sources.map((s) => s.source_id), warnings.at(-1)!.code]).toEqual([[source], "facts_claimed"]);
+      }
+    };
+    expect((await slow.insert.buildFacts()).sources.map((s) => s.source_id)).toEqual(["s0"]);
+  });
+
+  it("ends the running extractions before a stopped build gives its claims back", async () => {
+    let running = 0;
+    const extractor = new Counting(async (text) => {
+      if (text.startsWith("Item 0")) throw new ExtractionError("no key", { code: "llm_auth_failed" });
+      running++;
+      await sleep(50);
+      running--;
+    });
+    const graph = fresh({ extractor });
+    await save(graph, 3);
+    await expect(graph.insert.buildFacts({ at_once: 3 })).rejects.toThrow("no key");
+    expect([extractor.calls, running]).toEqual([3, 0]);
+  });
+
+  it.each([
+    [1, 3],
+    [8, 8],
+  ])("stops after three failures in a row, %i at once", async (at_once, calls) => {
+    const extractor = new Counting(async () => {
+      await sleep(10);
+      throw new ExtractionError("provider is down");
+    });
+    const graph = fresh({ extractor });
+    await save(graph, 20);
+    const done = await graph.insert.buildFacts({ at_once });
+    expect(extractor.calls).toBe(calls);
+    expect(done.warnings.map((w) => w.code)).toEqual([...Array(3).fill("facts_failed"), "build_stopped"]);
+    expect((await graph.insert.waiting()).filter((w) => w.state === "waiting")).toHaveLength(17);
+    extractor.before = async () => null;
+    expect((await graph.insert.buildFacts({ at_once })).sources).toHaveLength(17);
+  });
+
+  it("locks a source before erase reads what a build may add", async () => {
+    const graph = fresh({ extractor: new Counting() });
+    await graph.insert.text("Alpha leads to Omega", { source_id: "a" });
+    const calls: string[] = [];
+    watch(graph, {
+      matchNodes: (_ns: string, label: string) => calls.push(label),
+      lockKeys: () => calls.push("lock"),
+    });
+    await graph.sources.erase("a");
+    expect(calls).toContain("Evidence");
+    expect(calls.indexOf("lock")).toBeLessThan(calls.indexOf("Evidence"));
   });
 });

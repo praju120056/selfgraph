@@ -19,6 +19,8 @@ export function py(
     | "schema"
     | "supersede"
     | "unmerge"
+    | "later_save"
+    | "later_build"
     | "kuzu_isolation"
     | "exit_codes"
     | "cli_usage_errors"

@@ -402,6 +402,8 @@ WarningCode = Literal[
     "type_not_stored",
     "code_root_changed",
     "facts_failed",
+    "build_stopped",
+    "facts_claimed",
 ]
 WARNING_HINTS: dict[str, str] = {
     "unknown_entity_type": (
@@ -534,6 +536,17 @@ WARNING_HINTS: dict[str, str] = {
         "character, a new file that is empty, or a directory or file whose name is not valid UTF-8 or holds a "
         "control character, and left its sources as they are. Fix its permissions, save the file as UTF-8 text, add "
         "text to it, or rename it, or narrow `--glob` to leave a file out."
+    ),
+    "facts_claimed": (
+        "`insert.build_facts` skipped sources that another build holds, one that still runs or one that was "
+        "stopped, as by a crash. Their facts are not built, so the graph is not complete. The message says how many"
+        " and when they are free again, 10 minutes after that build took the last of them. Call "
+        "`insert.build_facts` again then; `insert.waiting` lists what still waits."
+    ),
+    "build_stopped": (
+        "`insert.build_facts` stopped after three failed sources in a row, since a provider that is down would fail "
+        "and charge for every source. The sources it did not try keep waiting. Fix the cause the `facts_failed` "
+        "warnings name, then call `insert.build_facts` again, with `retry_failed` set to build the failed ones too."
     ),
     "facts_failed": (
         "`insert.build_facts` could not extract the facts of a source, so the source keeps its text and its passages "
