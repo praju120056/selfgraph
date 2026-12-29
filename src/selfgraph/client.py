@@ -55,6 +55,7 @@ from .errors import (
     CLOSED_WRITE_MESSAGE,
     EMBEDDER_HINT,
     RERANK_EMBEDDER_HINT,
+    ExtractionError,
     StoreError,
     TransientError,
     ValidationError,
@@ -74,7 +75,7 @@ from .ids import (
     type_name,
 )
 from .insert import Insert
-from .llm.base import EmbedderArg, LLMArg, build_embedder, resolve_llm
+from .llm.base import EmbedderArg, LLMArg, build_embedder, resolve_llm, summarize_error
 from .llm.tasks import PASSES, LLMTasks, check_llm_tasks, resolved_passes, task_client, task_llm, task_tier
 from .models import (
     AnswerabilityReport,
@@ -2177,6 +2178,7 @@ class SelfGraph:
         progress: Callable[[int, int], object] | None = None,
         stopped: bool | None = None,
         waits: bool = False,
+        rechunk: bool = True,
     ) -> InsertResult:
         """Validate and write facts, with optional source provenance, in one store transaction.
 
@@ -2209,7 +2211,7 @@ class SelfGraph:
             result; what older versions stated between the same entities is not retired.
         @param sizes (tuple[int, int] | None): the chunk size and overlap from chunk_sizes, or None for the defaults.
         @param guard (Callable[[GraphPrimitives], Awaitable[None]] | None): run in the transaction before
-            replace_source replaces anything; what it raises cancels the write.
+            anything is written; what it raises cancels the write.
         @param progress (Callable[[int, int], object] | None): called with the facts written so far and the total after
             each kind of fact is written.
         @param stopped (bool | None): given by code.index, whether an earlier run stopped while writing this source,
@@ -2217,6 +2219,7 @@ class SelfGraph:
             unfinished while written, and their evidence goes out before the facts, so the next run finds what a stopped
             one left, retires what the file no longer states, and counts again.
         @param waits (bool): the text is saved without its facts, which a later build writes.
+        @param rechunk (bool): write the passages of the text; False when the save that waits stored them.
         @return (InsertResult): the insert result.
         """
         await self._ensure_ready()
@@ -2240,7 +2243,7 @@ class SelfGraph:
         async def _apply(tx: GraphPrimitives) -> InsertResult:
             created_at = now()
             _ops._require_datetime("event_time", default_event_time)
-            if replace_source and source_id is not None:
+            if source_id is not None:
                 await self._lock_source(tx, source_id, guard)
             missing: list[str] | None = [] if placeholders else None
             canonical = await _ops.validate_facts(
@@ -2335,6 +2338,7 @@ class SelfGraph:
                     version=version,
                     unfinished=tracked,
                     waits=waits,
+                    rechunk=rechunk,
                 )
 
             await _ops.preserve_entity_writes(
@@ -2539,7 +2543,9 @@ class SelfGraph:
             if source_id is not None and source_version is not None:
                 fields = version_fields(metadata, default_event_time)
                 part = incomplete or withheld
-                await link_version(tx, ns, source_id, source_version, fingerprint, part, fields, waits)
+                why = [w.message for w in warnings if w.code == "extraction_partial_failure" and w.chunk_id is not None]
+                error = summarize_error(ExtractionError(why[0]), rules=self._redact) if why else None
+                await link_version(tx, ns, source_id, source_version, fingerprint, part, fields, waits, error)
             _log.debug(
                 "inserted %d entities, %d relations, %d preferences, %d decisions (source=%s)",
                 len(resolved.entities),

@@ -4,7 +4,8 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from contextlib import suppress
 from datetime import date
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
@@ -19,8 +20,8 @@ from ._serde import L_EVIDENCE, L_SOURCE_VERSION, _stored_json, now
 from ._telemetry import counted
 from ._tracing import insert_attributes, sync_attributes, traced_method
 from .code._index import _held_sources, _retired
-from .errors import ExtractionError, SelfGraphError, ValidationError
-from .extraction.chunking import Chunking, chunk_sizes, require_chunking
+from .errors import ExtractionError, SelfGraphError, StoreError, ValidationError
+from .extraction.chunking import Chunking, _require_count, chunk_sizes, require_chunking
 from .extraction.extractor import LLMExtractor
 from .ids import (
     _require_id_size,
@@ -51,6 +52,7 @@ from .models import (
     check_options,
     tool_signatures,
 )
+from .protocols import GraphPrimitives
 from .provenance import applied_fields, check_quotes, find_moves, move_source, version_fields
 from .resolution import EntityResolver, ResolverMode
 from .schema import ContradictionMode, Schema, SchemaMode, as_schema, require_schema_for_mode
@@ -225,6 +227,8 @@ class Insert:
         rules: Redactor | None,
         chunk_size: int | None = None,
         chunk_overlap: int | None = None,
+        guard: Callable[[GraphPrimitives], Awaitable[None]] | None = None,
+        rechunk: bool = True,
     ) -> InsertResult:
         """Validate, extract, and write one text, as insert.text does inside its span.
 
@@ -232,6 +236,8 @@ class Insert:
         @param restated (bool): the text restates its whole source, so replace_source retires what it no longer
             yields even when the text is unchanged; every other parameter, restate included, is insert.text's.
         @param rules (Redactor | None): masks the text and evidence quotes before anything else reads them.
+        @param guard (Callable[[GraphPrimitives], Awaitable[None]] | None): as _apply_facts takes it.
+        @param rechunk (bool): as _apply_facts takes it.
         @return (InsertResult): what was inserted.
         """
         if resolver is not None:
@@ -403,6 +409,8 @@ class Insert:
             held_titles=extractor.held_titles if isinstance(extractor, LLMExtractor) else frozenset(),
             held_facts=extractor.held_facts if isinstance(extractor, LLMExtractor) else (),
             sizes=sizes,
+            guard=guard,
+            rechunk=rechunk,
         )
 
     @_store_call
@@ -425,6 +433,106 @@ class Insert:
             )
             for row in rows
         ]
+
+    @counted("insert.build_facts")
+    async def build_facts(
+        self, *, limit: int | None = None, retry_failed: bool = False, **options: Unpack[_NoOptions]
+    ) -> SyncResult:
+        """Extract and write the facts of the sources saved with facts="later", in the order they were saved.
+
+        Each source is one write, and the graph is complete when the call returns with no failed source and no limit.
+        A source whose extraction fails is marked failed and left out of later calls unless retry_failed is set. An
+        error every source would hit (llm_auth_failed, llm_model_not_found, missing_package) and any store error stop
+        the call and leave the rest waiting. A source built, replaced, retired, or erased in the meantime is left out.
+
+        Args:
+            limit: the most sources to build, None for all that wait now.
+            retry_failed: build the failed sources again too.
+
+        Returns:
+            each built or failed source with its insert result, and every warning.
+        """
+        check_options("insert.build_facts", options, ["limit", "retry_failed"])
+        _require_bool("retry_failed", retry_failed)
+        if limit is not None:
+            _require_count("limit", limit, minimum=1, named=True)
+        if self._c._extractor is None and self._c._extraction == "off":
+            raise ValidationError("build_facts needs a graph that extracts, and this one has extraction off")
+        ns = self._c.namespace
+        async with self._c._writing():
+            await self._c._ensure_ready()
+            reader = await self._c._reader()
+            if await _ops.waiting_versions(reader, ns, settled=True):
+                await self._c._in_tx(partial(_ops.clear_settled, ns=ns))
+            rows = await _ops.waiting_versions(reader, ns)
+            out = SyncResult()
+            for row in [r for r in rows if retry_failed or r["facts_state"] == "waiting"][:limit]:
+                with suppress(_NotWaiting):
+                    source, warnings = await self._settle(row, self._build(row))
+                    out.sources.append(source)
+                    out.warnings.extend(warnings)
+            return out
+
+    async def _settle(
+        self, row: dict[str, Any], build: Awaitable[InsertResult]
+    ) -> tuple[SyncedSource, list[InsertWarning]]:
+        """Wait for one build, and mark its version failed when the extraction failed.
+
+        @param row (dict[str, Any]): the version row.
+        @param build (Awaitable[InsertResult]): its build.
+        @return (tuple[SyncedSource, list[InsertWarning]]): the built or failed source and its warnings; raises
+            _NotWaiting when nothing was left to build, and what stops the whole call.
+        """
+        source_id = row["source_id"]
+        source = SyncedSource(source_id=source_id, status="failed", source_version=row["id"])
+        try:
+            source.result = await build
+        except SelfGraphError as exc:
+            if isinstance(exc, StoreError) or exc.code in _STOPS_SYNC:
+                raise
+            error = summarize_error(exc, rules=self._c._redact)
+            await self._c._in_tx(partial(_ops.fail_facts, ns=self._c.namespace, row=row, error=error))
+            message = f"the facts of {source_id} were not built: {error}"
+            return source, [InsertWarning(code="facts_failed", message=message, source_id=source_id)]
+        found = source.result.warnings
+        if not any(w.code == "extraction_partial_failure" and w.chunk_id is not None for w in found):
+            source.status = "added"
+        return source, found
+
+    async def _build(self, row: dict[str, Any]) -> InsertResult:
+        """Extract one waiting version and write its facts, unless it stopped waiting before the write.
+
+        @param row (dict[str, Any]): the version row.
+        @return (InsertResult): what was inserted; raises _NotWaiting when there is nothing to build any more.
+        """
+        ns = self._c.namespace
+        settings = _stored_json(row, "facts_json", {}, dict)
+        sizes = tuple(settings["sizes"] or (None, None))
+        reader = await self._c._reader()
+        if await _ops.still_waits(reader, ns, row) is None:
+            raise _NotWaiting
+        text = await _ops.waiting_text(reader, ns, row)
+        if text_version_id(row["source_id"], text, chunk_sizes(*sizes)) != row["id"]:
+            raise ExtractionError("the stored passages do not give back the saved text; insert the text again")
+
+        async def guard(tx: GraphPrimitives) -> None:
+            if await _ops.still_waits(tx, ns, row) is None:
+                raise _NotWaiting
+
+        given = applied_fields(row)
+        return await self._text(
+            text,
+            source_id=row["source_id"],
+            event_time=given["event_time"],
+            metadata=_stored_json(given, "metadata_json", {}, dict),
+            chunking=settings["chunking"],
+            chunk_size=sizes[0],
+            chunk_overlap=sizes[1],
+            force=True,
+            rules=None,
+            guard=guard,
+            rechunk=False,
+        )
 
     async def _llm_facts(
         self, text: str, source_id: str
@@ -1068,6 +1176,10 @@ def _fresh(stored: Mapping[str, Any], fingerprint: str) -> bool:
     @return (bool): True when extracting it again would repeat the stored extraction.
     """
     return not stored.get("incomplete") and stored.get("extraction_fingerprint") == fingerprint
+
+
+class _NotWaiting(Exception):
+    pass
 
 
 def _unchanged(source_id: str, version: str, diff: SourceDiff | None) -> InsertResult:

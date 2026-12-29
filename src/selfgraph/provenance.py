@@ -113,6 +113,7 @@ async def record_source(
     version: str | None = None,
     unfinished: bool = False,
     waits: bool = False,
+    rechunk: bool = True,
 ) -> tuple[str, list[Evidence]]:
     """Write the source, content-addressed version, and chunks, leaving the version unlinked until link_version.
 
@@ -130,14 +131,16 @@ async def record_source(
     @param version (str | None): the version id from insert_version, or None for the one of the text.
     @param unfinished (bool): mark the version unfinished until link_version, so code.index resumes a stopped write.
     @param waits (bool): the text is saved without its facts, so the version is marked waiting for them.
+    @param rechunk (bool): write the source and the passages; False when an earlier save stored them.
     @return (tuple[str, list[Evidence]]): the source version id and one source-level evidence (chunk_id None).
     """
     _ids._require_id_size("source", source_id)
     sv = version or _ids.text_version_id(source_id, parsed_text, sizes)
     source_node = _ids.source_node_id(source_id)
 
-    await runner.upsert_node(ns, L_SOURCE, source_node, {"id": source_node, "ns": ns, "source_id": source_id})
-    split = chunk_by(parsed_text, chunking, sizes)
+    if rechunk:
+        await runner.upsert_node(ns, L_SOURCE, source_node, {"id": source_node, "ns": ns, "source_id": source_id})
+    split = chunk_by(parsed_text, chunking, sizes) if rechunk else []
     stored = await runner.get_node(ns, L_SOURCE_VERSION, sv)
     marks = {k: True for k, held in (("incomplete", incomplete), ("unfinished", unfinished)) if held}
     waiting = {}
@@ -163,6 +166,9 @@ async def record_source(
         await runner.upsert_node(ns, L_SOURCE_VERSION, sv, {**stored, **waiting, "extraction_fingerprint": None})
     elif any(not stored.get(mark) for mark in marks):
         await runner.upsert_node(ns, L_SOURCE_VERSION, sv, {**stored, **marks})
+
+    if not rechunk:
+        return sv, [Evidence(source_id=source_id, source_version=sv, chunk_id=None)]
 
     chunks = []
     for chunk in split:
@@ -234,6 +240,7 @@ async def link_version(
     incomplete: bool = False,
     fields: Mapping[str, str | None] | None = None,
     waits: bool = False,
+    error: str | None = None,
 ) -> None:
     """Stamp and link a recorded version to its source as the insert's last writes, so a failed insert is retried.
 
@@ -246,6 +253,7 @@ async def link_version(
     @param fields (Mapping[str, str | None] | None): the insert's version_fields, stored apart from the version's own
         when they differ from the last applied ones, so the same insert is seen as unchanged next time.
     @param waits (bool): the text was saved without its facts, so the waiting mark stays.
+    @param error (str | None): why a chunk failed, kept with the failed state of a source that waited.
     """
     stored = await runner.get_node(ns, L_SOURCE_VERSION, version) or {}
     changes = {
@@ -260,7 +268,8 @@ async def link_version(
     }
     if stored.get("facts_state") is not None and not waits:
         if incomplete:
-            changes |= {"facts_state": "failed"}
+            settings = {**_stored_json(stored, "facts_json", {}, dict), "error": error}
+            changes |= {"facts_state": "failed", "facts_json": _dumps(settings)}
         else:
             await clear_marks(runner, ns, [{**stored, **changes}])
             changes = {}
