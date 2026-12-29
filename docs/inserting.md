@@ -1058,7 +1058,10 @@ for (const source of await graph.insert.waiting()) {
   were saved. The list is stored with the texts, so a process that stops loses
   nothing.
 - Inserting or syncing the same text again extracts it as usual and ends the
-  wait.
+  wait. The current facts are then the ones a normal insert at the save time
+  would have left. So a fact that another source withdrew meanwhile is current,
+  since this text still states it, and an old text does not replace a newer fact
+  that contradicts it.
 - With `replace_source`, the facts of the old text are retired at once, together
   with the text. The source has no facts until the new ones are written, but
   the graph never states what the text no longer says.
