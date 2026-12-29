@@ -1094,6 +1094,11 @@ const result = await graph.insert.buildFacts();
 console.log(result.sources.map((s) => [s.source_id, s.status]));
 ```
 
+On the CLI, use `insert text --facts-later` or `sync --facts-later`, then
+`selfgraph build-facts`. Over MCP, use `facts_later` on `insert_text`, then
+`build_facts`; `check_readiness` lists what waits. `insert.sync` takes
+`facts="later"` too.
+
 It returns the same result type as `insert.sync`. When it returns with no
 `failed` source and no `limit`, every source that waited has its facts, and the
 graph is the one a normal insert gives. Nothing runs in the background: your

@@ -327,6 +327,35 @@ await forEachStore("insert.text with facts later", (spec: StoreSpec) => {
     expect(await states(graph)).toEqual(["empty", "off", "apart"].map((id) => [id, "waiting"]));
   });
 
+  it("leaves given facts alone in a sync, and brings a retired source back", async () => {
+    const graph = fresh();
+    await graph.insert.text(BASE, { source_id: "a", facts });
+    await graph.insert.text(BASE, { source_id: "b" });
+    await graph.sources.retire("b");
+    const { sources } = await graph.insert.sync({ a: BASE, b: BASE }, { facts: "later" });
+    expect(sources.map((s) => [s.source_id, s.status])).toEqual([
+      ["a", "unchanged"],
+      ["b", "added"],
+    ]);
+    expect(await states(graph)).toEqual([["b", "waiting"]]);
+  });
+
+  it("moves a renamed file with its facts, and saves a waiting one again", async () => {
+    const extractor = new Counting();
+    const graph = fresh({ extractor });
+    const options = { folder: "notes", remove_missing: true, facts: "later" } as const;
+    const sync = async (name: string) => {
+      const { sources } = await graph.insert.sync({ [name]: "Alpha leads to Omega" }, options);
+      return sources.map((s) => `${s.source_id} ${s.status}`);
+    };
+    await sync("a");
+    expect(await sync("b")).toEqual(["a removed", "b added"]);
+    expect((await graph.insert.waiting()).map((w) => w.source_id)).toEqual(["b"]);
+    await graph.insert.buildFacts();
+    expect(await sync("c")).toEqual(["c moved"]);
+    expect([extractor.calls, await ends(graph), await graph.insert.waiting()]).toEqual([1, ["thing:omega"], []]);
+  });
+
   it("refuses options the build would lose", async () => {
     const graph = fresh();
     for (const options of [

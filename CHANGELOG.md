@@ -16,6 +16,7 @@ under Unreleased here.
 - `readiness` and `check_readiness` report the graph's `tiers`, and the memory block that `selfgraph install` writes tells agents to check them before the first save (#1774).
 - `insert.text` takes `facts="later"` to save a text that `search` and `retrieve` find at once, and `insert.waiting` lists the sources without facts (#2184).
 - `insert.build_facts` extracts and writes the facts of the sources that `insert.waiting` lists, several at once with `at_once` (#2184).
+- `sync` and `insert text` take `--facts-later`, `build-facts` builds what waits, the MCP server has a `build_facts` tool and a `facts_later` option on `insert_text`, and `readiness` lists sources without facts (#2184).
 
 ### Changed
 

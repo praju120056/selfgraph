@@ -272,13 +272,7 @@ class Insert:
         later = isinstance(facts, str)
         if later:
             per_call = (instructions, prompts, schema, schema_mode, resolver, contradiction, extraction)
-            if facts != "later" or not restate or any(option is not None for option in per_call):
-                raise ValidationError(
-                    'facts takes the facts to store or "later", which uses the settings of the graph that builds them '
-                    "and no instructions, prompts, schema, schema_mode, resolver, contradiction, extraction, or "
-                    "restate",
-                    field="facts",
-                )
+            _require_later(facts, (*per_call, None if restate else False))
             facts = None
         metadata = _require_json_mapping("metadata", metadata)
         event_time = parse_time(event_time, "event_time")
@@ -726,6 +720,7 @@ class Insert:
         dry_run: bool = False,
         event_time: Mapping[str, date | str] | None = None,
         metadata: Mapping[str, dict[str, JsonValue]] | None = None,
+        facts: Literal["later"] | None = None,
         **options: Unpack[_NoOptions],
     ) -> SyncResult:
         """Sync a set of text sources into the graph, extracting only the sources whose text or extraction changed.
@@ -768,6 +763,8 @@ class Insert:
             dry_run: report the status each source would get, with no extraction and no write.
             event_time: each source id with the default event time of its facts, as insert.text takes it.
             metadata: each source id with the extra properties to store on its source, as insert.text takes it.
+            facts: "later" to save each changed text without extracting it, as insert.text takes it; an unchanged text
+                is then left as it is even when the extraction settings changed.
 
         Returns:
             each source's status with its insert result or source diff, and every warning.
@@ -794,6 +791,7 @@ class Insert:
                 "dry_run",
                 "event_time",
                 "metadata",
+                "facts",
             ],
         )
         if not isinstance(sources, Mapping):
@@ -809,6 +807,8 @@ class Insert:
             _require_str("path", path)
         _require_bool("force", force)
         _require_bool("dry_run", dry_run)
+        per_call = (instructions, prompts, schema, schema_mode, resolver, contradiction, extraction)
+        later = facts is not None and _require_later(facts, per_call)
         require_chunking(chunking)
         sizes = chunk_sizes(chunk_size, chunk_overlap)
         rules = self._rules(redact)
@@ -836,15 +836,16 @@ class Insert:
                 (source_id, normalize_source_text(text)) for source_id, text in sources.items() if text is not None
             )
 
-            def fresh(source_id: str, stored: Mapping[str, Any]) -> bool:
+            def fresh(source_id: str, stored: Mapping[str, Any], done: bool | None = None) -> bool:
                 """Tell whether a stored version has this sync's settings, and the event time and metadata given.
 
                 @param source_id (str): the source id the event time and metadata are given for.
                 @param stored (Mapping[str, Any]): the stored version, empty when there is none.
+                @param done (bool | None): whether it has this sync's settings, or None to compare them.
                 @return (bool): True when the text need not be extracted again.
                 """
                 fields, applied = version_fields(extras.get(source_id), times.get(source_id)), applied_fields(stored)
-                return _fresh(stored, fingerprint) and all(
+                return (_fresh(stored, fingerprint) if done is None else done) and all(
                     source_id not in given_for or fields[key] == applied[key]
                     for key, given_for in (("event_time", times), ("metadata_json", extras))
                 )
@@ -873,7 +874,8 @@ class Insert:
                 old = moves.get(source_id)
                 current, stored = await self._version(source_id, version, single.get(source_id))
                 same = current == [version]
-                if old is None and same and not force and fresh(source_id, stored):
+                done = await self._saved(stored, sizes) if later else None
+                if old is None and same and not force and fresh(source_id, stored, done):
                     synced.append(SyncedSource(source_id=source_id, status="unchanged", source_version=version))
                     continue
                 if dry_run and old is None:
@@ -902,6 +904,7 @@ class Insert:
                         extraction=extraction,
                         replace_source=True,
                         chunking=chunking,
+                        facts=facts,
                         restated=same,
                         force=True,
                         rules=rules,
@@ -929,7 +932,8 @@ class Insert:
                 retired = len(result.source_diff.retired) if result.source_diff else 0
                 warnings.extend(_retired(source_id, result.warnings, retired, "no longer states them"))
                 before = stored.get("extraction_fingerprint")
-                if same and not force and not stored.get("incomplete") and before and before != fingerprint:
+                kept = same and not force and not later and not stored.get("incomplete")
+                if kept and before and before != fingerprint:
                     changed.append(before)
             if changed:
                 warnings.append(_settings_changed(changed, extractor, tier, chunking, sizes))
@@ -1259,6 +1263,22 @@ def _fresh(stored: Mapping[str, Any], fingerprint: str) -> bool:
     @return (bool): True when extracting it again would repeat the stored extraction.
     """
     return not stored.get("incomplete") and stored.get("extraction_fingerprint") == fingerprint
+
+
+def _require_later(facts: object, per_call: Iterable[object]) -> bool:
+    """Refuse a facts option that is a text other than "later", or one with settings that a later build would not see.
+
+    @param facts (object): the facts option.
+    @param per_call (Iterable[object]): the call's own settings, each None when it was not given.
+    @return (bool): True; raises ValidationError otherwise.
+    """
+    if facts != "later" or any(option is not None for option in per_call):
+        raise ValidationError(
+            'facts takes the facts to store or "later", which uses the settings of the graph that builds them '
+            "and no instructions, prompts, schema, schema_mode, resolver, contradiction, extraction, or restate",
+            field="facts",
+        )
+    return True
 
 
 class _NotWaiting(Exception):
